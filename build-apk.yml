@@ -36,6 +36,13 @@ jobs:
           key: buildozer-v3-${{ hashFiles('buildozer.spec') }}
           restore-keys: buildozer-v3-
 
+      - name: Check repo files
+        run: |
+          echo "=== java files in repo ==="
+          find . -name '*.java' -not -path './.buildozer/*'
+          echo "=== repo root ==="
+          ls -la
+
       - name: Install buildozer
         run: pip install --upgrade pip buildozer "cython==0.29.36"
 
@@ -54,6 +61,15 @@ jobs:
       - name: Build APK
         run: |
           buildozer android debug > build.log 2>&1 || (grep -n -i -E "error|failed|exception" build.log | grep -v "DEF' statement" | tail -n 40; echo ----- LAST LINES -----; tail -n 120 build.log; exit 1)
+
+      - name: Check APK contents
+        if: always()
+        run: |
+          mkdir -p /tmp/apk && cd /tmp/apk
+          unzip -o -q $GITHUB_WORKSPACE/bin/*.apk 'classes*.dex' || echo "NO APK"
+          for d in classes*.dex; do echo "$d:"; strings $d | grep -c -E "vlauncher/phone/(Recorder|Scanner)" ; done
+          echo "=== java copied into dist ==="
+          find $GITHUB_WORKSPACE/.buildozer -path '*src/main/java*' -name '*.java' | grep -i vlauncher || echo "NOT IN DIST"
 
       - name: Upload log
         if: always()
