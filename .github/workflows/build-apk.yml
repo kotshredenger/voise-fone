@@ -1,5 +1,13 @@
-name: Build APK
+      - name: Build APK, attempt 1 (downloads the SDK, may fail)
+        run: buildozer -v android debug || true
 
+      - name: Install stable build-tools
+        run: |
+          SDK=$HOME/.buildozer/android/platform/android-sdk
+          yes | $SDK/tools/bin/sdkmanager --sdk_root=$SDK "build-tools;34.0.0"
+
+      - name: Build APK
+        run: buildozer -v android debug
 on:
   workflow_dispatch:      # кнопка "Run workflow" на вкладке Actions
   push:
