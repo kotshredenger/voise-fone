@@ -33,7 +33,7 @@ jobs:
           path: |
             ~/.buildozer
             .buildozer
-                    key: buildozer-v2-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-v2-${{ hashFiles('buildozer.spec') }}
           restore-keys: buildozer-v2-
 
       - name: Install buildozer
@@ -46,7 +46,9 @@ jobs:
         run: |
           set +o pipefail
           SDK=$HOME/.buildozer/android/platform/android-sdk
-          yes | $SDK/tools/bin/sdkmanager --sdk_root=$SDK "build-tools;34.0.0"
+          SM=$(find $SDK -name sdkmanager -type f | head -n 1)
+          echo "sdkmanager: $SM"
+          yes | $SM --sdk_root=$SDK "build-tools;34.0.0"
           ls $SDK/build-tools
 
       - name: Build APK
