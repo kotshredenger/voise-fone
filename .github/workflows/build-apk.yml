@@ -36,10 +36,16 @@ jobs:
           key: buildozer-v3-${{ hashFiles('buildozer.spec') }}
           restore-keys: buildozer-v3-
 
-      - name: Check repo files
+      - name: Arrange java files
         run: |
-          echo "=== java files in repo ==="
-          find . -name '*.java' -not -path './.buildozer/*'
+          mkdir -p java/org/vlauncher/phone
+          for f in Recorder Scanner; do
+            src=$(find . -name "$f.java" -not -path './.buildozer/*' -not -path './java/org/vlauncher/phone/*' | head -n 1)
+            if [ -n "$src" ]; then cp "$src" java/org/vlauncher/phone/$f.java; fi
+            test -f java/org/vlauncher/phone/$f.java || { echo "ERROR: $f.java NOT FOUND in repo"; exit 1; }
+          done
+          echo "=== java files used ==="
+          find java -type f
           echo "=== repo root ==="
           ls -la
 
@@ -67,7 +73,7 @@ jobs:
         run: |
           mkdir -p /tmp/apk && cd /tmp/apk
           unzip -o -q $GITHUB_WORKSPACE/bin/*.apk 'classes*.dex' || echo "NO APK"
-          for d in classes*.dex; do echo "$d:"; strings $d | grep -c -E "vlauncher/phone/(Recorder|Scanner)" ; done
+          for d in classes*.dex; do echo "$d:"; strings $d | grep -c -E "vlauncher/phone/(Recorder|Scanner)" || true; done
           echo "=== java copied into dist ==="
           find $GITHUB_WORKSPACE/.buildozer -path '*src/main/java*' -name '*.java' | grep -i vlauncher || echo "NOT IN DIST"
 
