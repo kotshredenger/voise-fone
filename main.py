@@ -529,6 +529,7 @@ class MouseScreen(Screen):
         pad_row.add_widget(self.strip)
         root.add_widget(pad_row)
 
+        self.root_box = root
         self.toggle_bar = Button(font_size=sp(13), size_hint_y=None, height=dp(34), background_normal="",
                                  background_color=SURFACE, color=MUTED)
         self.toggle_bar.bind(on_release=lambda *_: self.toggle_panel())
@@ -574,7 +575,7 @@ class MouseScreen(Screen):
             b.bind(on_release=lambda *_, k=key: self.toggle_cam_opt(k))
             self.cam_buttons[key] = b
             self.cam_box.add_widget(b)
-        root.add_widget(self.panel)
+        # self.panel добавляется в root только когда открыта (см. layout_panel): скрытая панель не должна лежать на экране
 
         root.add_widget(tab_bar(app, "mouse"))
         self.add_widget(root)
@@ -613,12 +614,10 @@ class MouseScreen(Screen):
         if self.panel_open:
             kids = list(self.panel.children)
             self.panel.height = sum(c.height for c in kids) + dp(8) * max(0, len(kids) - 1)
-            self.panel.opacity = 1
-            self.panel.disabled = False
-        else:
-            self.panel.height = 0
-            self.panel.opacity = 0
-            self.panel.disabled = True
+            if self.panel.parent is None:
+                self.root_box.add_widget(self.panel, index=1)  # между полосой «Настройки» и вкладками внизу
+        elif self.panel.parent is not None:
+            self.root_box.remove_widget(self.panel)
         self.toggle_bar.text = "Настройки: скрыть" if self.panel_open else "Настройки: показать"
 
     def refresh_settings(self):
