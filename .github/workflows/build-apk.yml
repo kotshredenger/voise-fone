@@ -39,7 +39,7 @@ jobs:
       - name: Arrange java files
         run: |
           mkdir -p java/org/vlauncher/phone
-          for f in Recorder Scanner; do
+          for f in Recorder Scanner Motion; do
             src=$(find . -name "$f.java" -not -path './.buildozer/*' -not -path './java/org/vlauncher/phone/*' | head -n 1)
             if [ -n "$src" ]; then cp "$src" java/org/vlauncher/phone/$f.java; fi
             test -f java/org/vlauncher/phone/$f.java || { echo "ERROR: $f.java NOT FOUND in repo"; exit 1; }
