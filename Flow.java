@@ -7,6 +7,8 @@ import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.CaptureResult;
+import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
@@ -28,6 +30,12 @@ import java.util.Arrays;
  * Нужно разрешение CAMERA: Python запрашивает его до start().
  */
 public class Flow {
+    private static final long EXP_TARGET_NS = 5000000L;  // короткая выдержка: 1/200 с, чтобы не было смаза при движении
+    private static final int ISO_CAP = 1600;              // выше этого чувствительность не поднимаем: слишком шумно
+    private static final float FOCUS_DIOPTERS = 3.0f;     // фиксированный фокус: около 30 см (1 / метры)
+    private static final int METER_MIN_FRAMES = 8;        // сколько кадров автоэкспозиция «осматривается» перед фиксацией
+    private static final int METER_MAX_FRAMES = 30;
+
     private final FlowCore.Tracker tracker = new FlowCore.Tracker();
 
     private CameraDevice device;
@@ -38,6 +46,22 @@ public class Flow {
     private Range<Integer> fpsRange;
     private boolean afContinuous;
     private boolean videoStabOff;
+    private boolean manualSensor = false;   // камера умеет ручную выдержку и чувствительность
+    private long expMin = 0;
+    private long expMax = 0;
+    private int isoMin = 0;
+    private int isoMax = 0;
+    private float focusMin = 0f;            // 0: фокус у камеры фиксированный
+    private long frameNs = 33333333L;
+    private Surface surface;
+    private volatile boolean aeManual = false;
+    private volatile long manualExp = 0;
+    private volatile int manualIso = 0;
+    private int meterCount = 0;
+    private int settle = 0;
+    private double lockSum = 0;
+    private double lockMean = -1;
+    private int drift = 0;
     private boolean opticalStabOff;
     private int dw;
     private int dh;
@@ -54,6 +78,9 @@ public class Flow {
         active = false;
         tracker.reset();
         tracker.state = 0;
+        aeManual = false;
+        manualSensor = false;
+        meterCount = 0;
         try {
             CameraManager cm = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
             if (cm == null) {
@@ -94,6 +121,29 @@ public class Flow {
                         afContinuous = true;
                     }
                 }
+            }
+            // Ручная выдержка и фокус: без них автоэкспозиция тянет выдержку и смазывает картинку при движении,
+            // а непрерывный автофокус «дышит» и меняет масштаб картинки, который слежение принимает за движение
+            frameNs = fpsRange != null ? 1000000000L / Math.max(1, fpsRange.getUpper()) : 33333333L;
+            Float fm = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+            focusMin = fm == null ? 0f : fm;
+            int[] caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+            boolean hasManual = false;
+            if (caps != null) {
+                for (int cp : caps) {
+                    if (cp == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) {
+                        hasManual = true;
+                    }
+                }
+            }
+            Range<Long> er = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+            Range<Integer> ir = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+            if (hasManual && er != null && ir != null) {
+                expMin = er.getLower();
+                expMax = er.getUpper();
+                isoMin = ir.getLower();
+                isoMax = ir.getUpper();
+                manualSensor = true;
             }
             // Стабилизация гасит движение телефона в самой картинке: слежение видело бы его заниженным и с запозданием
             videoStabOff = false;
@@ -216,9 +266,154 @@ public class Flow {
         return best;
     }
 
+    /** Запрос кадров. manual = false: автоэкспозиция (осмотр сцены), true: зафиксированные короткая выдержка и ISO. */
+    private CaptureRequest buildRequest(boolean manual) throws Exception {
+        CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+        b.addTarget(surface);
+        if (manual) {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, manualExp);
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, manualIso);
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, Math.max(frameNs, manualExp));
+        } else if (fpsRange != null) {
+            b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
+        }
+        if (videoStabOff) {
+            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+        }
+        if (opticalStabOff) {
+            b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF);
+        }
+        if (focusMin > 0f) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, Math.min(focusMin, FOCUS_DIOPTERS));
+        } else if (afContinuous) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+        }
+        return b.build();
+    }
+
+    private final CameraCaptureSession.CaptureCallback meterCallback = new CameraCaptureSession.CaptureCallback() {
+        @Override
+        public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest request, TotalCaptureResult result) {
+            onMeter(result);
+        }
+    };
+
+    /** Автоэкспозиция осмотрела сцену: берём её яркость, но делаем выдержку короткой, а недостаток света добираем ISO. */
+    private void onMeter(TotalCaptureResult res) {
+        if (!running || !manualSensor || aeManual) {
+            return;
+        }
+        Long t = res.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+        Integer iso = res.get(CaptureResult.SENSOR_SENSITIVITY);
+        Integer st = res.get(CaptureResult.CONTROL_AE_STATE);
+        if (t == null || iso == null || t <= 0 || iso <= 0) {
+            return;
+        }
+        meterCount++;
+        boolean converged = st != null && (st == CaptureResult.CONTROL_AE_STATE_CONVERGED
+                || st == CaptureResult.CONTROL_AE_STATE_LOCKED);
+        if (meterCount >= METER_MAX_FRAMES || (meterCount >= METER_MIN_FRAMES && converged)) {
+            lockManual(t, iso);
+        }
+    }
+
+    private void lockManual(long t, int iso) {
+        double prod = (double) t * iso;  // «количество света», его сохраняем
+        long tn = Math.max(expMin, Math.min(t, EXP_TARGET_NS));
+        double isoN = prod / tn;
+        int cap = Math.max(isoMin, Math.min(isoMax, ISO_CAP));
+        if (isoN > cap) {
+            isoN = cap;
+            tn = (long) Math.min((double) t, prod / cap);
+        }
+        if (isoN < isoMin) {
+            isoN = isoMin;
+            tn = (long) (prod / isoMin);
+        }
+        tn = Math.max(expMin, Math.min(expMax, tn));
+        manualExp = tn;
+        manualIso = (int) Math.max(isoMin, Math.min(isoMax, Math.round(isoN)));
+        settle = 0;
+        lockSum = 0;
+        lockMean = -1;
+        drift = 0;
+        try {
+            if (session != null) {
+                session.setRepeatingRequest(buildRequest(true), null, handler);
+                aeManual = true;
+            }
+        } catch (Exception e) {
+            aeManual = false;  // не вышло: остаёмся на автоэкспозиции
+        }
+    }
+
+    /** Освещение сильно изменилось: возвращаемся на автоэкспозицию, она заново осмотрит сцену. */
+    private void remeter() {
+        meterCount = 0;
+        aeManual = false;
+        try {
+            if (session != null) {
+                session.setRepeatingRequest(buildRequest(false), meterCallback, handler);
+            }
+        } catch (Exception e) {
+            // ничего
+        }
+    }
+
+    /** Средняя яркость кадра по редкой сетке (0..255): сторожит, не изменился ли свет после фиксации выдержки. */
+    private static double sampleMean(Image.Plane p, int w, int h) {
+        java.nio.ByteBuffer buf = p.getBuffer();
+        int rs = p.getRowStride();
+        int ps = p.getPixelStride();
+        long sum = 0;
+        int n = 0;
+        for (int y = 4; y < h; y += 8) {
+            for (int x = 4; x < w; x += 8) {
+                sum += buf.get(y * rs + x * ps) & 0xff;
+                n++;
+            }
+        }
+        return n == 0 ? 0 : (double) sum / n;
+    }
+
+    private void watchLight(double mean) {
+        settle++;
+        if (settle < 6) {
+            return;  // первые кадры ещё со старыми настройками
+        }
+        if (lockMean < 0) {
+            lockSum += mean;
+            if (settle >= 10) {
+                lockMean = lockSum / 5;
+            }
+            return;
+        }
+        if (Math.abs(mean - lockMean) > Math.max(25.0, 0.3 * lockMean)) {
+            drift++;
+        } else {
+            drift = 0;
+        }
+        if (drift >= 8) {
+            remeter();
+        }
+    }
+
+    /** Коротко о режиме камеры для подсказки на экране. */
+    public String getInfo() {
+        if (!aeManual) {
+            return "";
+        }
+        long inv = manualExp > 0 ? Math.round(1e9 / manualExp) : 0;
+        return "1/" + inv + " с, ISO " + manualIso;
+    }
+
     private void createSession() {
         try {
-            final Surface surface = reader.getSurface();
+            surface = reader.getSurface();
             device.createCaptureSession(Arrays.asList(surface), new CameraCaptureSession.StateCallback() {
                 @Override
                 public void onConfigured(CameraCaptureSession s) {
@@ -228,23 +423,9 @@ public class Flow {
                     }
                     session = s;
                     try {
-                        CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-                        b.addTarget(surface);
-                        if (fpsRange != null) {
-                            b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
-                        }
-                        if (videoStabOff) {
-                            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
-                        }
-                        if (opticalStabOff) {
-                            b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-                                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF);
-                        }
-                        if (afContinuous) {
-                            b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
-                        }
-                        s.setRepeatingRequest(b.build(), null, handler);
+                        meterCount = 0;
+                        aeManual = false;
+                        s.setRepeatingRequest(buildRequest(false), manualSensor ? meterCallback : null, handler);
                     } catch (Exception e) {
                         error = "session_failed";
                     }
@@ -268,10 +449,13 @@ public class Flow {
                 return;
             }
             frames++;
+            Image.Plane p = img.getPlanes()[0];
+            if (aeManual) {
+                watchLight(sampleMean(p, img.getWidth(), img.getHeight()));
+            }
             if (!active) {
                 return;  // палец не на области: кадр не считаем
             }
-            Image.Plane p = img.getPlanes()[0];
             float[] gray = new float[dw * dh];
             FlowCore.downscaleY(p.getBuffer(), p.getRowStride(), p.getPixelStride(),
                     img.getWidth(), img.getHeight(), dw, dh, gray);

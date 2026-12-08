@@ -447,7 +447,8 @@ class MouseScreen(Screen):
     GAIN = 200  # пикселей на радиан при скорости 1; реальная скорость = GAIN * скорость
     TABLE_GAIN = 12  # режим «по столу»: пикселей на сантиметр при скорости 1
     CAMERA_GAIN = 5  # режим «камера»: пикселей курсора на точку кадра (80 точек по длинной стороне) при скорости 1
-    CAMERA_ACCEL = 0.8  # режим «камера»: на сколько усиливается быстрое движение (0 выключает: курсор всегда линейный)
+    CAMERA_ACCEL = 0.0  # режим «камера»: на сколько усиливается быстрое движение (0: курсор линейный, 0.8: до 1.8 раза)
+    CAMERA_SMOOTH = 0.04  # режим «камера»: сек, за которые движение от кадра растекается по тикам (плавность; 0 выключает)
     CAMERA_V_LO = 10.0  # точек кадра в секунду: медленнее этого усиления нет (точное наведение)
     CAMERA_V_HI = 70.0  # точек кадра в секунду: быстрее этого усиление полное
     MODES = ("motion", "camera", "table", "finger")
@@ -476,6 +477,7 @@ class MouseScreen(Screen):
         self.alive = False
         self.gen = 0
         self.pad_active = False
+        self.cam_buf = [0.0, 0.0]  # движение, ещё не отданное курсору (сглаживание между кадрами)
         self.cam_speed = 0.0  # сглаженная скорость движения в режиме «камера», точек кадра в секунду
         self.pending = [0.0, 0.0]
         self.lock = threading.Lock()
@@ -775,11 +777,13 @@ class MouseScreen(Screen):
             except Exception:
                 pass
         self.cam_speed = 0.0
+        self.cam_buf = [0.0, 0.0]
         self.pad_active = True
         self.pad.text = self.active_text()
 
     def pad_up(self):
         self.pad_active = False
+        self.cam_buf = [0.0, 0.0]
         self.pad.text = self.idle_text()
         with self.lock:
             self.pending = [0.0, 0.0]
@@ -805,6 +809,12 @@ class MouseScreen(Screen):
             return
         elif state == 1:
             text = "Слежу за поверхностью"
+            try:
+                info = str(self.motion.getInfo())
+            except Exception:
+                info = ""
+            if info:
+                text += f" ({info})"
         elif state == 2:
             text = "Мало деталей или слишком быстро"
         else:
@@ -851,6 +861,14 @@ class MouseScreen(Screen):
             gain *= self.camera_boost(rx, ry, dt)
         x = rx * gain * (-1 if self.inv_x else 1)
         y = ry * gain * (-1 if self.inv_y else 1)
+        if self.mode == "camera" and self.CAMERA_SMOOTH > 0:
+            # кадры приходят пачками (30-60 в секунду), тики чаще: растягиваем каждый шаг на несколько тиков, сумма не меняется
+            self.cam_buf[0] += x
+            self.cam_buf[1] += y
+            k = 1.0 - math.exp(-min(dt, 0.1) / self.CAMERA_SMOOTH)
+            x, y = self.cam_buf[0] * k, self.cam_buf[1] * k
+            self.cam_buf[0] -= x
+            self.cam_buf[1] -= y
         with self.lock:
             self.pending[0] = max(-2000.0, min(2000.0, self.pending[0] + x))
             self.pending[1] = max(-2000.0, min(2000.0, self.pending[1] + y))

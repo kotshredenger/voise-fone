@@ -37,7 +37,7 @@ public final class FlowCore {
     static final int MARGIN = 6;           // отступ сетки от края кадра
     static final int HP_RADIUS = 4;        // радиус размытия для высокочастотного фильтра
     static final int REFINE = 3;           // радиус точного поиска блока вокруг общего сдвига, точек
-    static final int COARSE_OK = 8;        // радиус грубого поиска (на уменьшенной картинке), когда слежение хорошее
+    static final int COARSE_OK = 5;        // радиус грубого поиска (на уменьшенной картинке), когда слежение хорошее
     static final int COARSE_LOST = 12;     // радиус грубого поиска, когда слежение потеряно
     static final double TEX_MIN = 1.0;     // меньше этого блок считаем гладким: опоры из него не будет
     static final double Q_MIN = 0.10;      // минимальная «острота» минимума совпадения блока
@@ -47,7 +47,9 @@ public final class FlowCore {
     static final int MIN_INLIERS = 3;      // сколько из них должно согласиться
     static final double KEY_SHIFT = 9.0;   // сдвиг от опорного кадра, после которого опорный кадр меняется
     static final int LOST_RESET = 8;       // столько плохих кадров подряд: берём текущий кадр опорным
-    static final double DEAD = 0.08;       // мёртвая зона слежения, точек кадра
+    static final double DEAD = 0.08;       // мёртвая зона слежения в покое, точек кадра
+    static final double DEAD_MOVING = 0.01; // и пока курсор едет: движение не должно идти «ступеньками»
+    static final int HOLD_FRAMES = 6;      // сколько кадров после движения мёртвая зона остаётся малой
 
     /** Размер кадра для сопоставления: меньшая сторона 90 точек, обе чётные. */
     public static int[] frameSize(int srcW, int srcH) {
@@ -248,6 +250,7 @@ public final class FlowCore {
         private double repV = 0;
         private double velU = 0;         // сдвиг за последний кадр: по нему предсказывается следующий
         private double velV = 0;
+        private int hold = 0;
         private int lost = 0;
         private final Fit fit = new Fit();
 
@@ -267,6 +270,7 @@ public final class FlowCore {
             repV = 0;
             velU = 0;
             velV = 0;
+            hold = 0;
             lost = 0;
             ax = 0;
             ay = 0;
@@ -362,10 +366,17 @@ public final class FlowCore {
             double ex = px - repU;
             double ey = py - repV;
             double dist = Math.hypot(ex, ey);
-            if (dist <= DEAD) {
+            double dead = hold > 0 ? DEAD_MOVING : DEAD;
+            if (dist <= dead) {
+                if (hold > 0) {
+                    hold--;
+                }
                 return;
             }
-            double f = 1.0 - DEAD / dist;
+            if (dist > DEAD) {
+                hold = HOLD_FRAMES;
+            }
+            double f = 1.0 - dead / dist;
             double sx = ex * f;
             double sy = ey * f;
             repU += sx;
