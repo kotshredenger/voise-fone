@@ -447,16 +447,25 @@ class MouseScreen(Screen):
     GAIN = 200  # пикселей на радиан при скорости 1; реальная скорость = GAIN * скорость
     TABLE_GAIN = 12  # режим «по столу»: пикселей на сантиметр при скорости 1
     CAMERA_GAIN = 5  # режим «камера»: пикселей курсора на точку кадра (80 точек по длинной стороне) при скорости 1
-    # Режим «камера»: что включено. Если стало хуже, чем в первой версии, выключай по одному (False) и пересобирай.
+    # Режим «камера»: начальные значения переключателей из панели настроек (дальше помнится выбор пользователя)
     CAMERA_OPTS = {
-        "legacy": False,       # True: старое слежение первой версии (один блок, кадр 60 точек), остальное не влияет
+        "legacy": True,        # True: слежение первой версии (один блок, кадр 60 точек), False: новое (сетка из 20 блоков)
         "high_fps": False,     # до 60 кадров/с вместо 30
         "manual_exp": False,   # короткая выдержка 1/200 с + ISO вместо автоэкспозиции (меньше смаза, больше шума)
-        "fixed_focus": False,  # фиксированный фокус 30 см вместо автофокуса (у телефона вплотную к столу бывает мыло)
+        "fixed_focus": False,  # фиксированный фокус 30 см вместо автофокуса
         "stab_off": False,     # выключить стабилизацию камеры, она прячет движение телефона
+        "smooth": False,       # сглаживание шага между кадрами (плавнее, но с задержкой около 40 мс)
     }
+    CAM_OPT_TITLES = (
+        ("legacy", "Слежение", "старое", "новое"),
+        ("high_fps", "Кадры в секунду", "до 60", "30"),
+        ("manual_exp", "Выдержка", "короткая", "авто"),
+        ("fixed_focus", "Фокус", "фиксированный", "авто"),
+        ("stab_off", "Стабилизация", "выключена", "как есть"),
+        ("smooth", "Сглаживание", "вкл", "выкл"),
+    )
     CAMERA_ACCEL = 0.0  # режим «камера»: на сколько усиливается быстрое движение (0: курсор линейный, 0.8: до 1.8 раза)
-    CAMERA_SMOOTH = 0.0  # режим «камера»: сек, за которые шаг кадра растекается по тикам (0 выключено, 0.04 сглаживает, но даёт задержку)
+    CAMERA_SMOOTH = 0.04  # режим «камера», если включено сглаживание: сек, за которые шаг кадра растекается по тикам
     CAMERA_V_LO = 10.0  # точек кадра в секунду: медленнее этого усиления нет (точное наведение)
     CAMERA_V_HI = 70.0  # точек кадра в секунду: быстрее этого усиление полное
     MODES = ("motion", "camera", "table", "finger")
@@ -475,6 +484,13 @@ class MouseScreen(Screen):
         self.app = app
         cfg = app.load_mouse()
         self.mode = cfg.get("mode") if cfg.get("mode") in self.MODES else "motion"
+        self.panel_open = bool(cfg.get("panel_open", False))  # панель настроек под областью: свёрнута, пока не откроешь
+        self.cam_opts = dict(self.CAMERA_OPTS)
+        saved_opts = cfg.get("cam_opts")
+        if isinstance(saved_opts, dict):
+            for k in self.cam_opts:
+                if k in saved_opts:
+                    self.cam_opts[k] = bool(saved_opts[k])
         self.mode_cfg = self.read_mode_cfg(cfg)  # у каждого режима свои скорость и инверсии
         self.speed, self.inv_x, self.inv_y, self.inv_wheel = 5, False, False, False
         self.apply_mode_cfg()
@@ -513,6 +529,12 @@ class MouseScreen(Screen):
         pad_row.add_widget(self.strip)
         root.add_widget(pad_row)
 
+        self.toggle_bar = Button(font_size=sp(13), size_hint_y=None, height=dp(34), background_normal="",
+                                 background_color=SURFACE, color=MUTED)
+        self.toggle_bar.bind(on_release=lambda *_: self.toggle_panel())
+        root.add_widget(self.toggle_bar)
+        self.panel = BoxLayout(orientation="vertical", spacing=dp(8), size_hint_y=None)
+
         speed_row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
         minus = Button(text="−", size_hint=(None, 1), width=dp(64), font_size=sp(22),
                        background_normal="", background_color=SURFACE, color=FG)
@@ -524,7 +546,7 @@ class MouseScreen(Screen):
         speed_row.add_widget(minus)
         speed_row.add_widget(self.speed_label)
         speed_row.add_widget(plus)
-        root.add_widget(speed_row)
+        self.panel.add_widget(speed_row)
 
         inv_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
         self.b_inv_x = Button(font_size=sp(13), background_normal="", background_color=SURFACE, color=FG)
@@ -533,7 +555,7 @@ class MouseScreen(Screen):
         self.b_inv_y.bind(on_release=lambda *_: self.toggle_inv("y"))
         inv_row.add_widget(self.b_inv_x)
         inv_row.add_widget(self.b_inv_y)
-        root.add_widget(inv_row)
+        self.panel.add_widget(inv_row)
 
         mode_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
         self.b_mode = Button(font_size=sp(13), background_normal="", background_color=SURFACE, color=FG)
@@ -542,7 +564,17 @@ class MouseScreen(Screen):
         self.b_inv_w.bind(on_release=lambda *_: self.toggle_inv("w"))
         mode_row.add_widget(self.b_mode)
         mode_row.add_widget(self.b_inv_w)
-        root.add_widget(mode_row)
+        self.panel.add_widget(mode_row)
+
+
+        self.cam_box = GridLayout(cols=2, spacing=dp(8), size_hint_y=None, height=dp(44) * 3 + dp(8) * 2)
+        self.cam_buttons = {}
+        for key, *_ in self.CAM_OPT_TITLES:
+            b = Button(font_size=sp(13), background_normal="", background_color=SURFACE, color=FG)
+            b.bind(on_release=lambda *_, k=key: self.toggle_cam_opt(k))
+            self.cam_buttons[key] = b
+            self.cam_box.add_widget(b)
+        root.add_widget(self.panel)
 
         root.add_widget(tab_bar(app, "mouse"))
         self.add_widget(root)
@@ -558,6 +590,37 @@ class MouseScreen(Screen):
         return b
 
     # ----- настройки -----
+    def toggle_panel(self):
+        self.panel_open = not self.panel_open
+        self.refresh_settings()
+        self.save()
+
+    def toggle_cam_opt(self, key):
+        self.cam_opts[key] = not self.cam_opts[key]
+        self.refresh_settings()
+        self.save()
+        if self.alive and self.mode == "camera":
+            self.stop()  # камера читает настройки при запуске
+            self.start()
+
+    def layout_panel(self):
+        """Показывает или сворачивает панель настроек; параметры камеры видны только в режиме «камера»."""
+        want_cam = self.mode == "camera"
+        if want_cam and self.cam_box.parent is None:
+            self.panel.add_widget(self.cam_box)
+        elif not want_cam and self.cam_box.parent is not None:
+            self.panel.remove_widget(self.cam_box)
+        if self.panel_open:
+            kids = list(self.panel.children)
+            self.panel.height = sum(c.height for c in kids) + dp(8) * max(0, len(kids) - 1)
+            self.panel.opacity = 1
+            self.panel.disabled = False
+        else:
+            self.panel.height = 0
+            self.panel.opacity = 0
+            self.panel.disabled = True
+        self.toggle_bar.text = "Настройки: скрыть" if self.panel_open else "Настройки: показать"
+
     def refresh_settings(self):
         self.speed_label.text = f"Скорость: {self.speed}"
         self.b_inv_x.text = "Влево-вправо: " + ("наоборот" if self.inv_x else "обычно")
@@ -566,6 +629,13 @@ class MouseScreen(Screen):
         titles = {"motion": "наклон" if self.tilt else "гироскоп", "camera": "камера",
                   "table": "по столу (опыт)", "finger": "палец"}
         self.b_mode.text = "Режим: " + titles[self.mode]
+        for key, title, on_text, off_text in self.CAM_OPT_TITLES:
+            on = self.cam_opts[key]
+            b = self.cam_buttons[key]
+            b.text = f"{title}: {on_text if on else off_text}"
+            b.background_color = ACCENT if on else SURFACE
+            b.color = DARK if on else FG
+        self.layout_panel()
 
     def change_speed(self, d):
         self.speed = min(10, max(1, self.speed + d))
@@ -609,7 +679,8 @@ class MouseScreen(Screen):
 
     def save(self):
         self.store_mode_cfg()
-        self.app.save_mouse({"mode": self.mode, "modes": self.mode_cfg})
+        self.app.save_mouse({"mode": self.mode, "modes": self.mode_cfg,
+                             "panel_open": self.panel_open, "cam_opts": self.cam_opts})
 
     def change_mode(self):
         was_alive = self.alive
@@ -692,7 +763,7 @@ class MouseScreen(Screen):
             if self.mode == "table":
                 motion.setTable(True)
             if self.mode == "camera":
-                o = self.CAMERA_OPTS
+                o = self.cam_opts
                 motion.setOptions(bool(o["legacy"]), bool(o["high_fps"]), bool(o["manual_exp"]),
                                   bool(o["fixed_focus"]), bool(o["stab_off"]))
             activity = autoclass("org.kivy.android.PythonActivity").mActivity
@@ -873,7 +944,7 @@ class MouseScreen(Screen):
             gain *= self.camera_boost(rx, ry, dt)
         x = rx * gain * (-1 if self.inv_x else 1)
         y = ry * gain * (-1 if self.inv_y else 1)
-        if self.mode == "camera" and self.CAMERA_SMOOTH > 0:
+        if self.mode == "camera" and self.cam_opts["smooth"] and self.CAMERA_SMOOTH > 0:
             # кадры приходят пачками (30-60 в секунду), тики чаще: растягиваем каждый шаг на несколько тиков, сумма не меняется
             self.cam_buf[0] += x
             self.cam_buf[1] += y
