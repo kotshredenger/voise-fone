@@ -2,20 +2,21 @@
 удерживаешь кнопку и говоришь: звук уходит на ПК, там распознаётся и выполняется команда."""
 import json
 import os
+import queue
 import threading
 import time
 
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
-from kivy.graphics import Color, Ellipse
+from kivy.graphics import Color, Ellipse, RoundedRectangle
 from kivy.metrics import dp, sp
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.button import Button
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.label import Label
-from kivy.uix.screenmanager import Screen, ScreenManager
+from kivy.uix.screenmanager import NoTransition, Screen, ScreenManager
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.textinput import TextInput
 from kivy.utils import platform
@@ -55,6 +56,21 @@ def button(text, on_release, color=SURFACE, height=56):
                background_normal="", background_color=color, color=FG if color == SURFACE else (0.06, 0.07, 0.16, 1))
     b.bind(on_release=lambda *_: on_release())
     return b
+
+
+DARK = (0.06, 0.07, 0.16, 1)
+
+
+def tab_bar(app, active):
+    """Нижняя панель вкладок: «Команды» и «Мышь»."""
+    bar = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(8))
+    for name, text in (("main", "Команды"), ("mouse", "Мышь")):
+        on = name == active
+        b = Button(text=text, font_size=sp(16), background_normal="",
+                   background_color=ACCENT if on else SURFACE, color=DARK if on else FG)
+        b.bind(on_release=lambda *_, n=name: app.open_tab(n))
+        bar.add_widget(b)
+    return bar
 
 
 class PttButton(ButtonBehavior, Label):
@@ -166,6 +182,7 @@ class MainScreen(Screen):
         self.grid.bind(minimum_height=self.grid.setter("height"))
         self.scroll.add_widget(self.grid)
         root.add_widget(self.scroll)
+        root.add_widget(tab_bar(app, "main"))
         self.add_widget(root)
 
     # ----- состояние -----
@@ -322,6 +339,292 @@ class MainScreen(Screen):
         threading.Thread(target=work, daemon=True).start()
 
 
+class TouchPad(Label):
+    """Область, которую надо держать: пока палец на ней, телефон двигает курсор."""
+
+    def __init__(self, on_down, on_up, **kw):
+        super().__init__(**kw)
+        self.active = False
+        self.on_down_cb = on_down
+        self.on_up_cb = on_up
+        self.color = FG
+        self.halign = "center"
+        self.valign = "middle"
+        self.font_size = sp(18)
+        self.bind(pos=self.redraw, size=self.redraw)
+        self.bind(size=lambda w, s: setattr(w, "text_size", (s[0] * 0.8, None)))
+        self.redraw()
+
+    def redraw(self, *_):
+        self.canvas.before.clear()
+        with self.canvas.before:
+            Color(*(ACCENT if self.active else SURFACE))
+            RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(18)])
+        self.color = DARK if self.active else FG
+
+    def on_touch_down(self, touch):
+        if self.collide_point(*touch.pos) and not self.active:
+            touch.grab(self)
+            self.active = True
+            self.redraw()
+            self.on_down_cb()
+            return True
+        return super().on_touch_down(touch)
+
+    def on_touch_up(self, touch):
+        if touch.grab_current is self:
+            touch.ungrab(self)
+            self.active = False
+            self.redraw()
+            self.on_up_cb()
+            return True
+        return super().on_touch_up(touch)
+
+
+class MouseScreen(Screen):
+    """Вкладка «Мышь»: ЛКМ и ПКМ сверху, ниже область, пока держишь её, курсор двигается наклоном телефона."""
+    GAIN = 200  # пикселей на радиан при скорости 1; реальная скорость = GAIN * скорость
+
+    def __init__(self, app, **kw):
+        super().__init__(**kw)
+        self.app = app
+        cfg = app.load_mouse()
+        self.speed = min(10, max(1, int(cfg.get("speed", 5))))
+        self.inv_x = bool(cfg.get("inv_x", False))
+        self.inv_y = bool(cfg.get("inv_y", False))
+        self.motion = None
+        self.alive = False
+        self.gen = 0
+        self.pad_active = False
+        self.pending = [0.0, 0.0]
+        self.lock = threading.Lock()
+        self.events = queue.Queue()
+        self.held = set()
+        self.tick_event = None
+        self.last_msg = ""
+
+        root = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(8))
+
+        buttons = BoxLayout(size_hint_y=None, height=dp(84), spacing=dp(10))
+        buttons.add_widget(self.mouse_button("ЛКМ", "left"))
+        buttons.add_widget(self.mouse_button("ПКМ", "right"))
+        root.add_widget(buttons)
+
+        self.status = label("", 14, MUTED, 24)
+        root.add_widget(self.status)
+
+        self.pad = TouchPad(self.pad_down, self.pad_up, text="Зажми здесь и води телефоном", size_hint=(1, 1))
+        root.add_widget(self.pad)
+
+        speed_row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
+        minus = Button(text="−", size_hint=(None, 1), width=dp(64), font_size=sp(22),
+                       background_normal="", background_color=SURFACE, color=FG)
+        plus = Button(text="+", size_hint=(None, 1), width=dp(64), font_size=sp(22),
+                      background_normal="", background_color=SURFACE, color=FG)
+        minus.bind(on_release=lambda *_: self.change_speed(-1))
+        plus.bind(on_release=lambda *_: self.change_speed(1))
+        self.speed_label = label("", 15, FG, 48, halign="center")
+        speed_row.add_widget(minus)
+        speed_row.add_widget(self.speed_label)
+        speed_row.add_widget(plus)
+        root.add_widget(speed_row)
+
+        inv_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        self.b_inv_x = Button(font_size=sp(13), background_normal="", background_color=SURFACE, color=FG)
+        self.b_inv_y = Button(font_size=sp(13), background_normal="", background_color=SURFACE, color=FG)
+        self.b_inv_x.bind(on_release=lambda *_: self.toggle_inv("x"))
+        self.b_inv_y.bind(on_release=lambda *_: self.toggle_inv("y"))
+        inv_row.add_widget(self.b_inv_x)
+        inv_row.add_widget(self.b_inv_y)
+        root.add_widget(inv_row)
+
+        root.add_widget(tab_bar(app, "mouse"))
+        self.add_widget(root)
+        self.refresh_settings()
+
+    def mouse_button(self, text, name):
+        b = Button(text=text, font_size=sp(20), background_normal="", background_down="",
+                   background_color=SURFACE, color=FG, always_release=True)
+        b.bind(state=lambda w, st: (setattr(w, "background_color", ACCENT if st == "down" else SURFACE),
+                                    setattr(w, "color", DARK if st == "down" else FG)))
+        b.bind(on_press=lambda *_: self.button_event(name, True),
+               on_release=lambda *_: self.button_event(name, False))
+        return b
+
+    # ----- настройки -----
+    def refresh_settings(self):
+        self.speed_label.text = f"Скорость: {self.speed}"
+        self.b_inv_x.text = "Влево-вправо: " + ("наоборот" if self.inv_x else "обычно")
+        self.b_inv_y.text = "Вверх-вниз: " + ("наоборот" if self.inv_y else "обычно")
+
+    def change_speed(self, d):
+        self.speed = min(10, max(1, self.speed + d))
+        self.refresh_settings()
+        self.save()
+
+    def toggle_inv(self, axis):
+        if axis == "x":
+            self.inv_x = not self.inv_x
+        else:
+            self.inv_y = not self.inv_y
+        self.refresh_settings()
+        self.save()
+
+    def save(self):
+        self.app.save_mouse({"speed": self.speed, "inv_x": self.inv_x, "inv_y": self.inv_y})
+
+    def set_status(self, text, color=MUTED):
+        self.status.text = text
+        self.status.color = color
+
+    # ----- жизненный цикл -----
+    def on_enter(self, *_):
+        self.start()
+
+    def on_leave(self, *_):
+        self.stop()
+
+    def start(self):
+        if self.alive:
+            return
+        self.set_status("")
+        self.motion = None
+        if platform == "android":
+            try:
+                motion = autoclass("org.vlauncher.phone.Motion")()
+                activity = autoclass("org.kivy.android.PythonActivity").mActivity
+                if motion.start(activity):
+                    self.motion = motion
+                else:
+                    self.set_status("В телефоне нет гироскопа: работают только кнопки", BAD)
+            except Exception as e:
+                self.set_status(f"Датчики не запустились: {e}", BAD)
+        else:
+            self.set_status("Датчики движения работают только на телефоне", BAD)
+        self.alive = True
+        self.gen += 1
+        with self.lock:
+            self.pending = [0.0, 0.0]
+        threading.Thread(target=self._sender, args=(self.gen,), daemon=True).start()
+        self.tick_event = Clock.schedule_interval(self._tick, 1 / 50)
+
+    def stop(self):
+        if not self.alive:
+            return
+        self.alive = False
+        self.pad_active = False
+        if self.tick_event is not None:
+            self.tick_event.cancel()
+            self.tick_event = None
+        if self.motion is not None:
+            try:
+                self.motion.stop()
+            except Exception:
+                pass
+            self.motion = None
+        held, self.held = list(self.held), set()
+        pc = self.app.pc
+        if held and pc:  # отпускаем зажатые кнопки, чтобы они не «залипли» на ПК
+
+            def release():
+                for name in held:
+                    try:
+                        pc.mouse_button(name, False)
+                    except vlclient.ClientError:
+                        pass
+
+            threading.Thread(target=release, daemon=True).start()
+
+    # ----- ввод -----
+    def button_event(self, name, down):
+        if not self.alive:
+            return
+        if down:
+            self.held.add(name)
+        else:
+            self.held.discard(name)
+        self.events.put((name, down))
+
+    def pad_down(self):
+        with self.lock:
+            self.pending = [0.0, 0.0]
+        if self.motion is not None:
+            try:
+                self.motion.take()  # выбрасываем накопленное, пока палец не лежал
+            except Exception:
+                pass
+        self.pad_active = True
+        self.pad.text = "Двигай телефоном"
+
+    def pad_up(self):
+        self.pad_active = False
+        self.pad.text = "Зажми здесь и води телефоном"
+        with self.lock:
+            self.pending = [0.0, 0.0]
+
+    def _tick(self, _dt):
+        if self.motion is None:
+            return
+        try:
+            r = self.motion.take()
+            rx, ry = float(r[0]), float(r[1])
+        except Exception:
+            return
+        if not self.pad_active:
+            return
+        gain = self.GAIN * self.speed
+        x = rx * gain * (-1 if self.inv_x else 1)
+        y = ry * gain * (-1 if self.inv_y else 1)
+        with self.lock:
+            self.pending[0] = max(-2000.0, min(2000.0, self.pending[0] + x))
+            self.pending[1] = max(-2000.0, min(2000.0, self.pending[1] + y))
+
+    def _report(self, text, color=BAD):
+        if text != self.last_msg:
+            self.last_msg = text
+            Clock.schedule_once(lambda dt: self.set_status(text, color))
+
+    def _sender(self, gen):
+        """Отдельный поток: отправляет на ПК нажатия кнопок и накопленное движение курсора."""
+        while self.alive and self.gen == gen:
+            pc = self.app.pc
+            if pc is None:
+                time.sleep(0.2)
+                continue
+            try:
+                try:
+                    ev = self.events.get(timeout=0.015)
+                except queue.Empty:
+                    ev = None
+                while ev is not None:
+                    pc.mouse_button(*ev)
+                    try:
+                        ev = self.events.get_nowait()
+                    except queue.Empty:
+                        ev = None
+                with self.lock:
+                    ix, iy = int(self.pending[0]), int(self.pending[1])
+                    self.pending[0] -= ix
+                    self.pending[1] -= iy
+                if ix or iy:
+                    pc.mouse(ix, iy)
+                if self.last_msg:
+                    self.last_msg = ""
+                    Clock.schedule_once(lambda dt: self.set_status(""))
+            except vlclient.ClientError as e:
+                with self.lock:
+                    self.pending = [0.0, 0.0]
+                if e.code == 404:
+                    self._report("Лаунчер на ПК не умеет управлять мышью: обнови его")
+                    time.sleep(2)
+                elif e.code == 401:
+                    Clock.schedule_once(lambda dt: self.app.dropped("ПК забыл этот телефон: подключи его заново"))
+                    return
+                else:
+                    self._report(str(e))
+                    time.sleep(0.5)
+
+
 class VoicePhoneApp(App):
     title = "Voice Launcher"
 
@@ -329,13 +632,16 @@ class VoicePhoneApp(App):
         Window.clearcolor = BG
         self.store = os.path.join(self.user_data_dir, "pc.json")
         self.rec_path = os.path.join(self.user_data_dir, "rec.pcm")
+        self.mouse_store = os.path.join(self.user_data_dir, "mouse.json")
         self.pc = self.load_pc()
         self.scanning = False
-        self.sm = ScreenManager()
+        self.sm = ScreenManager(transition=NoTransition())
         self.pair_screen = PairScreen(self, name="pair")
         self.main_screen = MainScreen(self, name="main")
+        self.mouse_screen = MouseScreen(self, name="mouse")
         self.sm.add_widget(self.pair_screen)
         self.sm.add_widget(self.main_screen)
+        self.sm.add_widget(self.mouse_screen)
         self.sm.current = "main" if self.pc else "pair"
         return self.sm
 
@@ -350,9 +656,13 @@ class VoicePhoneApp(App):
             self.main_screen.start(self.pc)
 
     def on_pause(self):
+        if self.sm.current == "mouse":
+            self.mouse_screen.stop()  # не держим гироскоп включённым в фоне
         return True  # иначе Android закрывает приложение, пока открыт сканер QR
 
     def on_resume(self):
+        if self.sm.current == "mouse":
+            self.mouse_screen.start()
         if self.pc and self.sm.current == "main" and not self.main_screen.connected:
             self.main_screen.reload()
 
@@ -373,6 +683,25 @@ class VoicePhoneApp(App):
         try:
             with open(self.store, "w", encoding="utf-8") as f:
                 json.dump(self.pc.state, f, ensure_ascii=False)
+        except OSError:
+            pass
+
+    def open_tab(self, name):
+        if self.pc:
+            self.sm.current = name
+
+    def load_mouse(self):
+        try:
+            with open(self.mouse_store, encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_mouse(self, cfg):
+        try:
+            with open(self.mouse_store, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
         except OSError:
             pass
 

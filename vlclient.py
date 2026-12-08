@@ -136,6 +136,14 @@ class Pc:
     def voice(self, pcm, rate=16000):
         return self._call("/api/voice", raw=pcm, headers={"X-Rate": str(rate)}, timeout=60)
 
+    def mouse(self, dx, dy):
+        """Сдвинуть курсор на ПК на dx, dy пикселей."""
+        return self._call("/api/mouse", data={"dx": int(dx), "dy": int(dy)}, timeout=3)
+
+    def mouse_button(self, button, down):
+        """Нажать (down=True) или отпустить кнопку мыши: 'left' или 'right'."""
+        return self._call("/api/mouse", data={"button": button, "state": "down" if down else "up"}, timeout=3)
+
     def unpair(self):
         try:
             self._call("/api/unpair", data={})
