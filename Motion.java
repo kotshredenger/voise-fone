@@ -17,6 +17,12 @@ import android.hardware.SensorManager;
  * "радианы", пропорциональные тому, насколько телефон наклонён от нуля, умноженному на время:
  * чем сильнее наклон, тем быстрее едет курсор. Вправо = плюс, носом вниз = плюс.
  * Телефон можно держать как угодно: оси считаются относительно положения при recenter().
+ *
+ * Режим «по столу» (setTable(true) до start()): телефон лежит на столе и двигается по нему как мышь.
+ * Только акселерометр: ускорение интегрируется в скорость и смещение. Дрейф гасится так: когда телефон
+ * неподвижен (ускорение около нуля) скорость обнуляется, а смещение датчика («нулевое» ускорение) подстраивается.
+ * take() отдаёт смещение в САНТИМЕТРАХ с прошлого вызова: {вправо = плюс, вперёд от себя = плюс}.
+ * Работают быстрые короткие движения; очень медленные ползущие датчик не чувствует.
  */
 public class Motion implements SensorEventListener {
     private static final double TILT_DEAD = 0.05;   // мёртвая зона наклона, рад (около 3 градусов)
@@ -32,10 +38,35 @@ public class Motion implements SensorEventListener {
     private boolean needRef = true;
     private int refCount = 0;
     private final double[] refSum = {0, 0, 0};
+
+    // режим «по столу»
+    private static final double TABLE_STILL = 0.12;    // м/с^2: слабее этого считаем, что телефон не ускоряется
+    private static final int TABLE_QUIET = 5;          // столько спокойных отсчётов подряд = телефон стоит
+    private static final double TABLE_LEAK = 1.5;      // с: постоянная времени утечки скорости (гасит дрейф)
+    private static final int TABLE_BIAS_SAMPLES = 12;  // отсчётов для оценки «нуля» и шума после recenter()
+    private static final double TABLE_NOISE_MULT = 3.5; // порог покоя = во столько раз больше шума датчика
+    private boolean tableRequested = false;
+    private boolean tableMode = false;
+    private final double[] tbias = {0, 0, 0};
+    private int tbiasCount = 0;
+    private boolean tbiasReady = false;
+    private final double[][] cal = new double[3][TABLE_BIAS_SAMPLES];
+    private double noise = 0;      // средний размах шума датчика в покое, м/с^2
+    private int quiet = 0;
+    private long lastAccNs = 0;
+    private double tvx = 0;
+    private double tvy = 0;
+    private double tdx = 0;
+    private double tdy = 0;
     private long lastNs = 0;
     private long lastTakeNs = 0;
     private double dx = 0;
     private double dy = 0;
+
+    /** Включает режим «по столу». Вызывать до start(). */
+    public synchronized void setTable(boolean on) {
+        tableRequested = on;
+    }
 
     public synchronized boolean start(Context context) {
         stop();
@@ -44,6 +75,22 @@ public class Motion implements SensorEventListener {
             if (manager == null) {
                 return false;
             }
+            if (tableRequested) {
+                Sensor acc = manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+                if (acc == null) {
+                    manager = null;
+                    return false;
+                }
+                tableMode = true;
+                tiltMode = false;
+                resetTable();
+                if (!manager.registerListener(this, acc, 10000)) {
+                    stop();
+                    return false;
+                }
+                return true;
+            }
+            tableMode = false;
             Sensor gyro = manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
             Sensor grav = manager.getDefaultSensor(Sensor.TYPE_GRAVITY);
             gravityIsAccel = false;
@@ -98,6 +145,26 @@ public class Motion implements SensorEventListener {
         }
     }
 
+    private void resetTable() {
+        tbias[0] = 0;
+        tbias[1] = 0;
+        tbias[2] = 0;
+        tbiasCount = 0;
+        tbiasReady = false;
+        noise = 0;
+        quiet = 0;
+        lastAccNs = 0;
+        tvx = 0;
+        tvy = 0;
+        tdx = 0;
+        tdy = 0;
+    }
+
+    /** true, если работает режим «по столу». */
+    public synchronized boolean isTable() {
+        return tableMode;
+    }
+
     /** true, если гироскопа нет и работает режим наклона. */
     public synchronized boolean isTilt() {
         return tiltMode;
@@ -105,6 +172,10 @@ public class Motion implements SensorEventListener {
 
     /** Запоминает текущее положение как «ноль» наклона (в режиме с гироскопом ничего не делает). */
     public synchronized void recenter() {
+        if (tableMode) {
+            resetTable();
+            return;
+        }
         needRef = true;
         refCount = 0;
         refSum[0] = 0;
@@ -116,6 +187,12 @@ public class Motion implements SensorEventListener {
 
     /** Возвращает накопленные повороты {dx, dy} в радианах и обнуляет их (в режиме наклона: за время с прошлого вызова). */
     public synchronized double[] take() {
+        if (tableMode) {
+            double[] r = new double[]{tdx, tdy};
+            tdx = 0;
+            tdy = 0;
+            return r;
+        }
         if (tiltMode) {
             return takeTilt();
         }
@@ -175,9 +252,78 @@ public class Motion implements SensorEventListener {
         return v < 0 ? -m : m;
     }
 
+    private void tableSample(SensorEvent e) {
+        double ax = e.values[0];
+        double ay = e.values[1];
+        double az = e.values[2];
+        if (!tbiasReady) {
+            // сразу после recenter() телефон считаем неподвижным: среднее первых отсчётов = «нулевое» ускорение
+            cal[0][tbiasCount] = ax;
+            cal[1][tbiasCount] = ay;
+            cal[2][tbiasCount] = az;
+            tbiasCount++;
+            lastAccNs = e.timestamp;
+            if (tbiasCount >= TABLE_BIAS_SAMPLES) {
+                double var = 0;
+                for (int k = 0; k < 3; k++) {
+                    double mean = 0;
+                    for (int i = 0; i < tbiasCount; i++) {
+                        mean += cal[k][i];
+                    }
+                    mean /= tbiasCount;
+                    tbias[k] = mean;
+                    for (int i = 0; i < tbiasCount; i++) {
+                        var += (cal[k][i] - mean) * (cal[k][i] - mean);
+                    }
+                }
+                noise = Math.sqrt(var / tbiasCount);
+                tbiasReady = true;
+            }
+            return;
+        }
+        double dt = (e.timestamp - lastAccNs) * 1e-9;
+        lastAccNs = e.timestamp;
+        if (dt <= 0 || dt > 0.1) {
+            return;
+        }
+        double hx = ax - tbias[0];
+        double hy = ay - tbias[1];
+        double hz = az - tbias[2];
+        double mag = Math.sqrt(hx * hx + hy * hy + hz * hz);
+        double still = Math.max(TABLE_STILL, TABLE_NOISE_MULT * noise);
+        if (mag < still) {
+            quiet++;
+        } else {
+            quiet = 0;
+        }
+        if (quiet >= TABLE_QUIET) {
+            // телефон стоит: гасим скорость и подтягиваем «ноль» к текущему показанию
+            tvx = 0;
+            tvy = 0;
+            tbias[0] += (ax - tbias[0]) * 0.1;
+            tbias[1] += (ay - tbias[1]) * 0.1;
+            tbias[2] += (az - tbias[2]) * 0.1;
+            noise += (mag - noise) * 0.02;  // оценка шума следит за состоянием датчика в покое
+            return;
+        }
+        tvx += hx * dt;
+        tvy += hy * dt;
+        double k = Math.exp(-dt / TABLE_LEAK);
+        tvx *= k;
+        tvy *= k;
+        tdx += tvx * dt * 100.0;   // метры в сантиметры
+        tdy += tvy * dt * 100.0;
+    }
+
     @Override
     public synchronized void onSensorChanged(SensorEvent e) {
         int type = e.sensor.getType();
+        if (tableMode) {
+            if (type == Sensor.TYPE_ACCELEROMETER) {
+                tableSample(e);
+            }
+            return;
+        }
         if (type == Sensor.TYPE_GYROSCOPE) {
             if (lastNs != 0) {
                 double dt = (e.timestamp - lastNs) * 1e-9;

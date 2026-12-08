@@ -342,11 +342,12 @@ class MainScreen(Screen):
 class TouchPad(Label):
     """Область, которую надо держать: пока палец на ней, телефон двигает курсор."""
 
-    def __init__(self, on_down, on_up, **kw):
+    def __init__(self, on_down, on_up, on_move=None, **kw):
         super().__init__(**kw)
         self.active = False
         self.on_down_cb = on_down
         self.on_up_cb = on_up
+        self.on_move_cb = on_move
         self.color = FG
         self.halign = "center"
         self.valign = "middle"
@@ -371,6 +372,13 @@ class TouchPad(Label):
             return True
         return super().on_touch_down(touch)
 
+    def on_touch_move(self, touch):
+        if touch.grab_current is self:
+            if self.on_move_cb is not None:
+                self.on_move_cb(touch.dx, touch.dy)
+            return True
+        return super().on_touch_move(touch)
+
     def on_touch_up(self, touch):
         if touch.grab_current is self:
             touch.ungrab(self)
@@ -381,9 +389,63 @@ class TouchPad(Label):
         return super().on_touch_up(touch)
 
 
+class ScrollStrip(Label):
+    """Полоса «колёсико»: проводишь пальцем вверх или вниз, на ПК крутится колёсико мыши."""
+
+    def __init__(self, on_notch, **kw):
+        super().__init__(**kw)
+        self.on_notch_cb = on_notch
+        self.active = False
+        self.acc = 0.0
+        self.step = dp(26)  # на столько пикселей движения пальца приходится один щелчок
+        self.color = FG
+        self.halign = "center"
+        self.valign = "middle"
+        self.font_size = sp(14)
+        self.bind(pos=self.redraw, size=self.redraw)
+        self.bind(size=lambda w, s: setattr(w, "text_size", (s[0] - dp(8), None)))
+        self.redraw()
+
+    def redraw(self, *_):
+        self.canvas.before.clear()
+        with self.canvas.before:
+            Color(*(ACCENT if self.active else SURFACE))
+            RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(18)])
+        self.color = DARK if self.active else FG
+
+    def on_touch_down(self, touch):
+        if self.collide_point(*touch.pos) and not self.active:
+            touch.grab(self)
+            self.active = True
+            self.acc = 0.0
+            self.redraw()
+            return True
+        return super().on_touch_down(touch)
+
+    def on_touch_move(self, touch):
+        if touch.grab_current is self:
+            self.acc += touch.dy  # у Kivy ось y направлена вверх: палец вверх = плюс
+            n = int(self.acc / self.step)
+            if n:
+                self.acc -= n * self.step
+                self.on_notch_cb(n)
+            return True
+        return super().on_touch_move(touch)
+
+    def on_touch_up(self, touch):
+        if touch.grab_current is self:
+            touch.ungrab(self)
+            self.active = False
+            self.redraw()
+            return True
+        return super().on_touch_up(touch)
+
+
 class MouseScreen(Screen):
     """Вкладка «Мышь»: ЛКМ и ПКМ сверху, ниже область, пока держишь её, курсор двигается наклоном телефона."""
     GAIN = 200  # пикселей на радиан при скорости 1; реальная скорость = GAIN * скорость
+    TABLE_GAIN = 12  # режим «по столу»: пикселей на сантиметр при скорости 1
+    MODES = ("motion", "table", "finger")
 
     def __init__(self, app, **kw):
         super().__init__(**kw)
@@ -392,6 +454,8 @@ class MouseScreen(Screen):
         self.speed = min(10, max(1, int(cfg.get("speed", 5))))
         self.inv_x = bool(cfg.get("inv_x", False))
         self.inv_y = bool(cfg.get("inv_y", False))
+        self.inv_wheel = bool(cfg.get("inv_wheel", False))
+        self.mode = cfg.get("mode") if cfg.get("mode") in self.MODES else "motion"
         self.motion = None
         self.tilt = False  # True, если гироскопа нет и курсор ведёт наклон телефона
         self.alive = False
@@ -414,8 +478,14 @@ class MouseScreen(Screen):
         self.status = label("", 14, MUTED, 24)
         root.add_widget(self.status)
 
-        self.pad = TouchPad(self.pad_down, self.pad_up, text="Зажми здесь и води телефоном", size_hint=(1, 1))
-        root.add_widget(self.pad)
+        pad_row = BoxLayout(spacing=dp(8))
+        self.pad = TouchPad(self.pad_down, self.pad_up, on_move=self.pad_move,
+                            text="Зажми здесь и води телефоном", size_hint=(1, 1))
+        self.strip = ScrollStrip(self.wheel_event, text="Колёсико\n\nводи пальцем вверх и вниз",
+                                 size_hint=(None, 1), width=dp(84))
+        pad_row.add_widget(self.pad)
+        pad_row.add_widget(self.strip)
+        root.add_widget(pad_row)
 
         speed_row = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
         minus = Button(text="−", size_hint=(None, 1), width=dp(64), font_size=sp(22),
@@ -439,6 +509,15 @@ class MouseScreen(Screen):
         inv_row.add_widget(self.b_inv_y)
         root.add_widget(inv_row)
 
+        mode_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        self.b_mode = Button(font_size=sp(13), background_normal="", background_color=SURFACE, color=FG)
+        self.b_inv_w = Button(font_size=sp(13), background_normal="", background_color=SURFACE, color=FG)
+        self.b_mode.bind(on_release=lambda *_: self.change_mode())
+        self.b_inv_w.bind(on_release=lambda *_: self.toggle_inv("w"))
+        mode_row.add_widget(self.b_mode)
+        mode_row.add_widget(self.b_inv_w)
+        root.add_widget(mode_row)
+
         root.add_widget(tab_bar(app, "mouse"))
         self.add_widget(root)
         self.refresh_settings()
@@ -457,6 +536,9 @@ class MouseScreen(Screen):
         self.speed_label.text = f"Скорость: {self.speed}"
         self.b_inv_x.text = "Влево-вправо: " + ("наоборот" if self.inv_x else "обычно")
         self.b_inv_y.text = "Вверх-вниз: " + ("наоборот" if self.inv_y else "обычно")
+        self.b_inv_w.text = "Колёсико: " + ("наоборот" if self.inv_wheel else "как в телефоне")
+        titles = {"motion": "наклон" if self.tilt else "гироскоп", "table": "по столу (опыт)", "finger": "палец"}
+        self.b_mode.text = "Режим: " + titles[self.mode]
 
     def change_speed(self, d):
         self.speed = min(10, max(1, self.speed + d))
@@ -466,13 +548,26 @@ class MouseScreen(Screen):
     def toggle_inv(self, axis):
         if axis == "x":
             self.inv_x = not self.inv_x
+        elif axis == "w":
+            self.inv_wheel = not self.inv_wheel
         else:
             self.inv_y = not self.inv_y
         self.refresh_settings()
         self.save()
 
     def save(self):
-        self.app.save_mouse({"speed": self.speed, "inv_x": self.inv_x, "inv_y": self.inv_y})
+        self.app.save_mouse({"speed": self.speed, "inv_x": self.inv_x, "inv_y": self.inv_y,
+                             "inv_wheel": self.inv_wheel, "mode": self.mode})
+
+    def change_mode(self):
+        was_alive = self.alive
+        if was_alive:
+            self.stop()
+        self.mode = self.MODES[(self.MODES.index(self.mode) + 1) % len(self.MODES)]
+        self.refresh_settings()
+        self.save()
+        if was_alive:
+            self.start()
 
     def set_status(self, text, color=MUTED):
         self.status.text = text
@@ -491,23 +586,31 @@ class MouseScreen(Screen):
         self.set_status("")
         self.motion = None
         self.tilt = False
-        if platform == "android":
+        if self.mode == "finger":
+            self.set_status("Води пальцем по области, как по тачпаду", MUTED)
+        elif platform == "android":
             try:
                 motion = autoclass("org.vlauncher.phone.Motion")()
+                if self.mode == "table":
+                    motion.setTable(True)
                 activity = autoclass("org.kivy.android.PythonActivity").mActivity
                 if motion.start(activity):
                     self.motion = motion
                     self.tilt = bool(motion.isTilt())
-                    if self.tilt:
+                    if self.mode == "table":
+                        self.set_status("Положи телефон на стол, держи руку на области и води им быстрыми "
+                                        "короткими движениями, как мышью", MUTED)
+                    elif self.tilt:
                         self.set_status("Гироскопа нет: курсор едет, пока телефон наклонён, "
                                         "и чем сильнее наклон, тем он быстрее", MUTED)
                 else:
-                    self.set_status("Датчики движения недоступны: работают только кнопки", BAD)
+                    self.set_status("Датчики движения недоступны: работают только кнопки и режим «палец»", BAD)
             except Exception as e:
                 self.set_status(f"Датчики не запустились: {e}", BAD)
         else:
             self.set_status("Датчики движения работают только на телефоне", BAD)
         self.pad.text = self.idle_text()
+        self.refresh_settings()
         self.alive = True
         self.gen += 1
         with self.lock:
@@ -550,28 +653,55 @@ class MouseScreen(Screen):
             self.held.add(name)
         else:
             self.held.discard(name)
-        self.events.put((name, down))
+        self.events.put(("btn", name, down))
+
+    def wheel_event(self, n):
+        """n щелчков от полосы: палец вверх = плюс. Как на телефоне, палец вверх прокручивает страницу вниз."""
+        if self.alive and n:
+            self.events.put(("wheel", n if self.inv_wheel else -n))
 
     def idle_text(self):
+        if self.mode == "finger":
+            return "Води пальцем здесь, как по тачпаду"
+        if self.mode == "table":
+            return "Зажми здесь и води телефоном по столу"
         return "Зажми здесь и наклоняй телефон" if self.tilt else "Зажми здесь и води телефоном"
+
+    def active_text(self):
+        if self.mode == "finger":
+            return "Води пальцем"
+        if self.mode == "table":
+            return "Води телефоном по столу"
+        return "Наклоняй телефон" if self.tilt else "Двигай телефоном"
 
     def pad_down(self):
         with self.lock:
             self.pending = [0.0, 0.0]
         if self.motion is not None:
             try:
-                self.motion.recenter()  # без гироскопа: текущее положение телефона становится нулём наклона
+                self.motion.recenter()  # без гироскопа и по столу: текущее положение становится нулём
                 self.motion.take()  # выбрасываем накопленное, пока палец не лежал
             except Exception:
                 pass
         self.pad_active = True
-        self.pad.text = "Наклоняй телефон" if self.tilt else "Двигай телефоном"
+        self.pad.text = self.active_text()
 
     def pad_up(self):
         self.pad_active = False
         self.pad.text = self.idle_text()
         with self.lock:
             self.pending = [0.0, 0.0]
+
+    def pad_move(self, dx, dy):
+        """Режим «палец»: сдвиг пальца по области двигает курсор."""
+        if self.mode != "finger" or not self.pad_active:
+            return
+        gain = self.speed / 3.0
+        x = dx * gain * (-1 if self.inv_x else 1)
+        y = -dy * gain * (-1 if self.inv_y else 1)  # у Kivy ось y вверх, у курсора вниз
+        with self.lock:
+            self.pending[0] = max(-2000.0, min(2000.0, self.pending[0] + x))
+            self.pending[1] = max(-2000.0, min(2000.0, self.pending[1] + y))
 
     def _tick(self, _dt):
         if self.motion is None:
@@ -583,7 +713,7 @@ class MouseScreen(Screen):
             return
         if not self.pad_active:
             return
-        gain = self.GAIN * self.speed
+        gain = (self.TABLE_GAIN if self.mode == "table" else self.GAIN) * self.speed
         x = rx * gain * (-1 if self.inv_x else 1)
         y = ry * gain * (-1 if self.inv_y else 1)
         with self.lock:
@@ -607,12 +737,18 @@ class MouseScreen(Screen):
                     ev = self.events.get(timeout=0.015)
                 except queue.Empty:
                     ev = None
+                wheel = 0
                 while ev is not None:
-                    pc.mouse_button(*ev)
+                    if ev[0] == "wheel":
+                        wheel += ev[1]  # несколько щелчков подряд шлём одним запросом
+                    else:
+                        pc.mouse_button(ev[1], ev[2])
                     try:
                         ev = self.events.get_nowait()
                     except queue.Empty:
                         ev = None
+                if wheel:
+                    pc.wheel(wheel)
                 with self.lock:
                     ix, iy = int(self.pending[0]), int(self.pending[1])
                     self.pending[0] -= ix

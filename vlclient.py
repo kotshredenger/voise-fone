@@ -144,6 +144,10 @@ class Pc:
         """Нажать (down=True) или отпустить кнопку мыши: 'left' или 'right'."""
         return self._call("/api/mouse", data={"button": button, "state": "down" if down else "up"}, timeout=3)
 
+    def wheel(self, clicks):
+        """Покрутить колёсико: положительное число - вверх, отрицательное - вниз (щелчки)."""
+        return self._call("/api/mouse", data={"wheel": int(clicks)}, timeout=3)
+
     def unpair(self):
         try:
             self._call("/api/unpair", data={})
