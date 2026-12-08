@@ -1,0 +1,95 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git zip unzip autoconf libtool pkg-config zlib1g-dev \
+            libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev build-essential
+
+      - name: Cache Android SDK/NDK and build files
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.buildozer
+            .buildozer
+          key: buildozer-v3-${{ hashFiles('buildozer.spec') }}
+          restore-keys: buildozer-v3-
+
+      - name: Arrange java files
+        run: |
+          mkdir -p java/org/vlauncher/phone
+          for f in Recorder Scanner Motion Flow FlowCore; do
+            src=$(find . -name "$f.java" -not -path './.buildozer/*' -not -path './java/org/vlauncher/phone/*' | head -n 1)
+            if [ -n "$src" ]; then cp "$src" java/org/vlauncher/phone/$f.java; fi
+            test -f java/org/vlauncher/phone/$f.java || { echo "ERROR: $f.java NOT FOUND in repo"; exit 1; }
+          done
+          echo "=== java files used ==="
+          find java -type f
+          echo "=== repo root ==="
+          ls -la
+
+      - name: Install buildozer
+        run: pip install --upgrade pip buildozer "cython==0.29.36"
+
+      - name: First run (only downloads the Android SDK, may fail)
+        run: buildozer android debug > first.log 2>&1 || true
+
+      - name: Install stable build-tools
+        run: |
+          set +o pipefail
+          SDK=$HOME/.buildozer/android/platform/android-sdk
+          SM=$(find $SDK -name sdkmanager -type f | head -n 1)
+          echo "sdkmanager: $SM"
+          yes | $SM --sdk_root=$SDK "build-tools;34.0.0"
+          ls $SDK/build-tools
+
+      - name: Build APK
+        run: |
+          buildozer android debug > build.log 2>&1 || (grep -n -i -E "error|failed|exception" build.log | grep -v "DEF' statement" | tail -n 40; echo ----- LAST LINES -----; tail -n 120 build.log; exit 1)
+
+      - name: Check APK contents
+        if: always()
+        run: |
+          mkdir -p /tmp/apk && cd /tmp/apk
+          unzip -o -q $GITHUB_WORKSPACE/bin/*.apk 'classes*.dex' || echo "NO APK"
+          for d in classes*.dex; do echo "$d:"; strings $d | grep -c -E "vlauncher/phone/(Recorder|Scanner|Motion|Flow|FlowCore)" || true; done
+          echo "=== java copied into dist ==="
+          find $GITHUB_WORKSPACE/.buildozer -path '*src/main/java*' -name '*.java' | grep -i vlauncher || echo "NOT IN DIST"
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            first.log
+          if-no-files-found: ignore
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-launcher-apk
+          path: bin/*.apk
+          if-no-files-found: error

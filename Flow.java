@@ -20,7 +20,7 @@ import java.util.Arrays;
 
 /**
  * Управление курсором по камере, как у оптической мыши. Задняя камера смотрит на стол, пол или стену,
- * по сдвигу картинки считается движение телефона. Картинка с камеры нигде не показывается: кадры идут
+ * по сдвигу картинки (по сетке из 20 опорных блоков, см. FlowCore) считается движение телефона. Картинка с камеры нигде не показывается: кадры идут
  * только в ImageReader, окна предпросмотра нет.
  *
  * Тот же набор методов, что у Motion: start(), stop(), take(), recenter(). Дополнительно release()
@@ -37,6 +37,8 @@ public class Flow {
     private Handler handler;
     private Range<Integer> fpsRange;
     private boolean afContinuous;
+    private boolean videoStabOff;
+    private boolean opticalStabOff;
     private int dw;
     private int dh;
     private int orientation = 90;
@@ -90,6 +92,25 @@ public class Flow {
                 for (int m : af) {
                     if (m == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) {
                         afContinuous = true;
+                    }
+                }
+            }
+            // Стабилизация гасит движение телефона в самой картинке: слежение видело бы его заниженным и с запозданием
+            videoStabOff = false;
+            int[] vs = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES);
+            if (vs != null) {
+                for (int m : vs) {
+                    if (m == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) {
+                        videoStabOff = true;
+                    }
+                }
+            }
+            opticalStabOff = false;
+            int[] os = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
+            if (os != null) {
+                for (int m : os) {
+                    if (m == CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF) {
+                        opticalStabOff = true;
                     }
                 }
             }
@@ -167,6 +188,21 @@ public class Flow {
         if (ranges == null) {
             return null;
         }
+        // Чем больше кадров в секунду, тем меньше задержка, короче выдержка (меньше смаз) и меньше сдвиг между кадрами.
+        // Берём диапазон до 60 к/с, но только переменный (нижняя граница не выше 30): в темноте камера сама
+        // замедлится и наберёт света, а не выдаст тёмную шумную картинку.
+        Range<Integer> fast = null;
+        for (Range<Integer> r : ranges) {
+            if (r.getUpper() > 30 && r.getUpper() <= 60 && r.getLower() <= 30) {
+                if (fast == null || r.getUpper() > fast.getUpper()
+                        || (r.getUpper().equals(fast.getUpper()) && r.getLower() < fast.getLower())) {
+                    fast = r;
+                }
+            }
+        }
+        if (fast != null) {
+            return fast;
+        }
         Range<Integer> best = null;
         for (Range<Integer> r : ranges) {
             if (r.getUpper() > 30) {
@@ -196,6 +232,14 @@ public class Flow {
                         b.addTarget(surface);
                         if (fpsRange != null) {
                             b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
+                        }
+                        if (videoStabOff) {
+                            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+                        }
+                        if (opticalStabOff) {
+                            b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF);
                         }
                         if (afContinuous) {
                             b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
@@ -291,7 +335,7 @@ public class Flow {
         tracker.reset();
     }
 
-    /** Накопленное движение курсора {dx, dy} в точках кадра (80 точек в ширину) с прошлого вызова. */
+    /** Накопленное движение курсора {dx, dy} в точках кадра (80 точек по длинной стороне) с прошлого вызова. */
     public synchronized double[] take() {
         double[] r = new double[]{tracker.ax, tracker.ay};
         tracker.ax = 0;

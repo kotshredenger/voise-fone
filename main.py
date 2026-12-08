@@ -1,6 +1,7 @@
 """Голосовой лаунчер: приложение для телефона. Подключается к лаунчеру на ПК по QR-коду,
 удерживаешь кнопку и говоришь: звук уходит на ПК, там распознаётся и выполняется команда."""
 import json
+import math
 import os
 import queue
 import threading
@@ -445,7 +446,10 @@ class MouseScreen(Screen):
     """Вкладка «Мышь»: ЛКМ и ПКМ сверху, ниже область, пока держишь её, курсор двигается наклоном телефона."""
     GAIN = 200  # пикселей на радиан при скорости 1; реальная скорость = GAIN * скорость
     TABLE_GAIN = 12  # режим «по столу»: пикселей на сантиметр при скорости 1
-    CAMERA_GAIN = 5  # режим «камера»: пикселей курсора на точку кадра (80 точек в ширину) при скорости 1
+    CAMERA_GAIN = 5  # режим «камера»: пикселей курсора на точку кадра (80 точек по длинной стороне) при скорости 1
+    CAMERA_ACCEL = 0.8  # режим «камера»: на сколько усиливается быстрое движение (0 выключает: курсор всегда линейный)
+    CAMERA_V_LO = 10.0  # точек кадра в секунду: медленнее этого усиления нет (точное наведение)
+    CAMERA_V_HI = 70.0  # точек кадра в секунду: быстрее этого усиление полное
     MODES = ("motion", "camera", "table", "finger")
     DEFAULTS = {"speed": 5, "inv_x": False, "inv_y": False, "inv_wheel": False}
     CAMERA_ERRORS = {
@@ -472,6 +476,7 @@ class MouseScreen(Screen):
         self.alive = False
         self.gen = 0
         self.pad_active = False
+        self.cam_speed = 0.0  # сглаженная скорость движения в режиме «камера», точек кадра в секунду
         self.pending = [0.0, 0.0]
         self.lock = threading.Lock()
         self.events = queue.Queue()
@@ -769,6 +774,7 @@ class MouseScreen(Screen):
                 self.motion.take()  # выбрасываем накопленное, пока палец не лежал
             except Exception:
                 pass
+        self.cam_speed = 0.0
         self.pad_active = True
         self.pad.text = self.active_text()
 
@@ -817,7 +823,16 @@ class MouseScreen(Screen):
             self.pending[0] = max(-2000.0, min(2000.0, self.pending[0] + x))
             self.pending[1] = max(-2000.0, min(2000.0, self.pending[1] + y))
 
-    def _tick(self, _dt):
+    def camera_boost(self, rx, ry, dt):
+        """Баллистика курсора в режиме «камера»: медленно ведёшь = точно, быстро ведёшь = дальше."""
+        if dt <= 0:
+            return 1.0
+        k = 1.0 - math.exp(-dt / 0.12)  # скорость сглаживаем: за один тик кадр может не прийти
+        self.cam_speed += (math.hypot(rx, ry) / dt - self.cam_speed) * k
+        t = (self.cam_speed - self.CAMERA_V_LO) / (self.CAMERA_V_HI - self.CAMERA_V_LO)
+        return 1.0 + self.CAMERA_ACCEL * max(0.0, min(1.0, t))
+
+    def _tick(self, dt):
         if self.motion is None:
             return
         try:
@@ -832,6 +847,8 @@ class MouseScreen(Screen):
         if not self.pad_active:
             return
         gain = {"table": self.TABLE_GAIN, "camera": self.CAMERA_GAIN}.get(self.mode, self.GAIN) * self.speed
+        if self.mode == "camera":
+            gain *= self.camera_boost(rx, ry, dt)
         x = rx * gain * (-1 if self.inv_x else 1)
         y = ry * gain * (-1 if self.inv_y else 1)
         with self.lock:
