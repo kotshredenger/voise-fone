@@ -39,7 +39,7 @@ jobs:
       - name: Arrange java files
         run: |
           mkdir -p java/org/vlauncher/phone
-          for f in Recorder Scanner Motion; do
+          for f in Recorder Scanner Motion Flow FlowCore; do
             src=$(find . -name "$f.java" -not -path './.buildozer/*' -not -path './java/org/vlauncher/phone/*' | head -n 1)
             if [ -n "$src" ]; then cp "$src" java/org/vlauncher/phone/$f.java; fi
             test -f java/org/vlauncher/phone/$f.java || { echo "ERROR: $f.java NOT FOUND in repo"; exit 1; }
@@ -73,7 +73,7 @@ jobs:
         run: |
           mkdir -p /tmp/apk && cd /tmp/apk
           unzip -o -q $GITHUB_WORKSPACE/bin/*.apk 'classes*.dex' || echo "NO APK"
-          for d in classes*.dex; do echo "$d:"; strings $d | grep -c -E "vlauncher/phone/(Recorder|Scanner)" || true; done
+          for d in classes*.dex; do echo "$d:"; strings $d | grep -c -E "vlauncher/phone/(Recorder|Scanner|Motion|Flow|FlowCore)" || true; done
           echo "=== java copied into dist ==="
           find $GITHUB_WORKSPACE/.buildozer -path '*src/main/java*' -name '*.java' | grep -i vlauncher || echo "NOT IN DIST"
 

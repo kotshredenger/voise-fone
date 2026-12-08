@@ -445,17 +445,28 @@ class MouseScreen(Screen):
     """Вкладка «Мышь»: ЛКМ и ПКМ сверху, ниже область, пока держишь её, курсор двигается наклоном телефона."""
     GAIN = 200  # пикселей на радиан при скорости 1; реальная скорость = GAIN * скорость
     TABLE_GAIN = 12  # режим «по столу»: пикселей на сантиметр при скорости 1
-    MODES = ("motion", "table", "finger")
+    CAMERA_GAIN = 5  # режим «камера»: пикселей курсора на точку кадра (80 точек в ширину) при скорости 1
+    MODES = ("motion", "camera", "table", "finger")
+    DEFAULTS = {"speed": 5, "inv_x": False, "inv_y": False, "inv_wheel": False}
+    CAMERA_ERRORS = {
+        "no_permission": "Нет доступа к камере: разреши её в настройках Android для этого приложения",
+        "no_camera": "На телефоне не нашлась задняя камера",
+        "no_size": "Камера не даёт подходящий размер кадра",
+        "open_failed": "Камера не открылась",
+        "session_failed": "Камера не запустилась: возможно, её занимает другое приложение",
+        "disconnected": "Камера отключилась: её занято другим приложением",
+    }
 
     def __init__(self, app, **kw):
         super().__init__(**kw)
         self.app = app
         cfg = app.load_mouse()
-        self.speed = min(10, max(1, int(cfg.get("speed", 5))))
-        self.inv_x = bool(cfg.get("inv_x", False))
-        self.inv_y = bool(cfg.get("inv_y", False))
-        self.inv_wheel = bool(cfg.get("inv_wheel", False))
         self.mode = cfg.get("mode") if cfg.get("mode") in self.MODES else "motion"
+        self.mode_cfg = self.read_mode_cfg(cfg)  # у каждого режима свои скорость и инверсии
+        self.speed, self.inv_x, self.inv_y, self.inv_wheel = 5, False, False, False
+        self.apply_mode_cfg()
+        self.hint = ""
+        self.tick_n = 0
         self.motion = None
         self.tilt = False  # True, если гироскопа нет и курсор ведёт наклон телефона
         self.alive = False
@@ -537,7 +548,8 @@ class MouseScreen(Screen):
         self.b_inv_x.text = "Влево-вправо: " + ("наоборот" if self.inv_x else "обычно")
         self.b_inv_y.text = "Вверх-вниз: " + ("наоборот" if self.inv_y else "обычно")
         self.b_inv_w.text = "Колёсико: " + ("наоборот" if self.inv_wheel else "как в телефоне")
-        titles = {"motion": "наклон" if self.tilt else "гироскоп", "table": "по столу (опыт)", "finger": "палец"}
+        titles = {"motion": "наклон" if self.tilt else "гироскоп", "camera": "камера",
+                  "table": "по столу (опыт)", "finger": "палец"}
         self.b_mode.text = "Режим: " + titles[self.mode]
 
     def change_speed(self, d):
@@ -555,15 +567,42 @@ class MouseScreen(Screen):
         self.refresh_settings()
         self.save()
 
+    def read_mode_cfg(self, cfg):
+        """Настройки каждого режима отдельно. Старый файл без режимов отдаётся режиму «движение»."""
+        saved = cfg.get("modes") if isinstance(cfg.get("modes"), dict) else None
+        out = {}
+        for m in self.MODES:
+            d = dict(self.DEFAULTS)
+            src = saved.get(m) if saved is not None else (cfg if m == "motion" else None)
+            if isinstance(src, dict):
+                try:
+                    d["speed"] = min(10, max(1, int(src.get("speed", d["speed"]))))
+                except (TypeError, ValueError):
+                    pass
+                for k in ("inv_x", "inv_y", "inv_wheel"):
+                    d[k] = bool(src.get(k, d[k]))
+            out[m] = d
+        return out
+
+    def store_mode_cfg(self):
+        self.mode_cfg[self.mode] = {"speed": self.speed, "inv_x": self.inv_x,
+                                    "inv_y": self.inv_y, "inv_wheel": self.inv_wheel}
+
+    def apply_mode_cfg(self):
+        d = self.mode_cfg[self.mode]
+        self.speed, self.inv_x, self.inv_y, self.inv_wheel = d["speed"], d["inv_x"], d["inv_y"], d["inv_wheel"]
+
     def save(self):
-        self.app.save_mouse({"speed": self.speed, "inv_x": self.inv_x, "inv_y": self.inv_y,
-                             "inv_wheel": self.inv_wheel, "mode": self.mode})
+        self.store_mode_cfg()
+        self.app.save_mouse({"mode": self.mode, "modes": self.mode_cfg})
 
     def change_mode(self):
         was_alive = self.alive
         if was_alive:
             self.stop()
+        self.store_mode_cfg()
         self.mode = self.MODES[(self.MODES.index(self.mode) + 1) % len(self.MODES)]
+        self.apply_mode_cfg()
         self.refresh_settings()
         self.save()
         if was_alive:
@@ -580,35 +619,47 @@ class MouseScreen(Screen):
     def on_leave(self, *_):
         self.stop()
 
+    def camera_allowed(self):
+        """Спрашивает у Android разрешение на камеру. True, если оно уже есть."""
+        try:
+            from android.permissions import Permission, check_permission, request_permissions
+        except Exception:
+            return True  # модуля нет: пусть Java сам сообщит, если доступа не будет
+        if check_permission(Permission.CAMERA):
+            return True
+        request_permissions([Permission.CAMERA], self._camera_perm_result)
+        return False
+
+    def _camera_perm_result(self, permissions, grants):
+        ok = bool(grants) and all(grants)
+        Clock.schedule_once(lambda dt: self._camera_perm_done(ok))
+
+    def _camera_perm_done(self, ok):
+        if self.mode != "camera" or not self.alive:
+            return
+        if ok:
+            self.stop()
+            self.start()
+        else:
+            self.set_status(self.CAMERA_ERRORS["no_permission"], BAD)
+
     def start(self):
         if self.alive:
             return
         self.set_status("")
         self.motion = None
         self.tilt = False
+        self.hint = ""
         if self.mode == "finger":
-            self.set_status("Води пальцем по области, как по тачпаду", MUTED)
+            self.hint = "Води пальцем по области, как по тачпаду"
+            self.set_status(self.hint, MUTED)
         elif platform == "android":
-            try:
-                motion = autoclass("org.vlauncher.phone.Motion")()
-                if self.mode == "table":
-                    motion.setTable(True)
-                activity = autoclass("org.kivy.android.PythonActivity").mActivity
-                if motion.start(activity):
-                    self.motion = motion
-                    self.tilt = bool(motion.isTilt())
-                    if self.mode == "table":
-                        self.set_status("Положи телефон на стол, держи руку на области и води им быстрыми "
-                                        "короткими движениями, как мышью", MUTED)
-                    elif self.tilt:
-                        self.set_status("Гироскопа нет: курсор едет, пока телефон наклонён, "
-                                        "и чем сильнее наклон, тем он быстрее", MUTED)
-                else:
-                    self.set_status("Датчики движения недоступны: работают только кнопки и режим «палец»", BAD)
-            except Exception as e:
-                self.set_status(f"Датчики не запустились: {e}", BAD)
+            if self.mode == "camera" and not self.camera_allowed():
+                self.set_status("Разреши приложению доступ к камере: картинка с неё нигде не показывается", MUTED)
+            else:
+                self.start_sensor()
         else:
-            self.set_status("Датчики движения работают только на телефоне", BAD)
+            self.set_status("Датчики движения и камера работают только на телефоне", BAD)
         self.pad.text = self.idle_text()
         self.refresh_settings()
         self.alive = True
@@ -617,6 +668,37 @@ class MouseScreen(Screen):
             self.pending = [0.0, 0.0]
         threading.Thread(target=self._sender, args=(self.gen,), daemon=True).start()
         self.tick_event = Clock.schedule_interval(self._tick, 1 / 50)
+
+    def start_sensor(self):
+        """Запускает Java-класс режима: Flow (камера) или Motion (гироскоп, наклон, по столу)."""
+        try:
+            name = "Flow" if self.mode == "camera" else "Motion"
+            motion = autoclass(f"org.vlauncher.phone.{name}")()
+            if self.mode == "table":
+                motion.setTable(True)
+            activity = autoclass("org.kivy.android.PythonActivity").mActivity
+            if not motion.start(activity):
+                if self.mode == "camera":
+                    err = str(motion.getError())
+                    self.set_status(self.CAMERA_ERRORS.get(err, f"Камера не запустилась ({err})"), BAD)
+                else:
+                    self.set_status("Датчики движения недоступны: работают только кнопки и режим «палец»", BAD)
+                return
+            self.motion = motion
+            self.tilt = bool(motion.isTilt())
+            if self.mode == "camera":
+                self.hint = ("Камера смотрит на поверхность и нигде не показывается. Держи палец на области "
+                             "и води телефоном; нужен свет и рисунок на поверхности")
+            elif self.mode == "table":
+                self.hint = ("Положи телефон на стол, держи руку на области и води им быстрыми "
+                             "короткими движениями, как мышью")
+            elif self.tilt:
+                self.hint = ("Гироскопа нет: курсор едет, пока телефон наклонён, "
+                             "и чем сильнее наклон, тем он быстрее")
+            if self.hint:
+                self.set_status(self.hint, MUTED)
+        except Exception as e:
+            self.set_status(f"Датчики не запустились: {e}", BAD)
 
     def stop(self):
         if not self.alive:
@@ -665,6 +747,8 @@ class MouseScreen(Screen):
             return "Води пальцем здесь, как по тачпаду"
         if self.mode == "table":
             return "Зажми здесь и води телефоном по столу"
+        if self.mode == "camera":
+            return "Зажми здесь и води телефоном над поверхностью"
         return "Зажми здесь и наклоняй телефон" if self.tilt else "Зажми здесь и води телефоном"
 
     def active_text(self):
@@ -672,6 +756,8 @@ class MouseScreen(Screen):
             return "Води пальцем"
         if self.mode == "table":
             return "Води телефоном по столу"
+        if self.mode == "camera":
+            return "Води телефоном"
         return "Наклоняй телефон" if self.tilt else "Двигай телефоном"
 
     def pad_down(self):
@@ -691,6 +777,34 @@ class MouseScreen(Screen):
         self.pad.text = self.idle_text()
         with self.lock:
             self.pending = [0.0, 0.0]
+        if self.motion is not None and self.mode == "camera":
+            try:
+                self.motion.release()  # камера: пока палец не на области, кадры не считаем
+            except Exception:
+                pass
+            if self.hint:
+                self.set_status(self.hint, MUTED)
+
+    def camera_status(self):
+        """Несколько раз в секунду обновляет подсказку: хорошо ли камера видит поверхность."""
+        try:
+            err = str(self.motion.getError())
+            state = int(self.motion.getState())
+        except Exception:
+            return
+        color = MUTED
+        if err:
+            text, color = self.CAMERA_ERRORS.get(err, f"Камера: ошибка {err}"), BAD
+        elif not self.pad_active:
+            return
+        elif state == 1:
+            text = "Слежу за поверхностью"
+        elif state == 2:
+            text = "Мало деталей или слишком быстро"
+        else:
+            text = "Жду кадры с камеры…"
+        if self.status.text != text:
+            self.set_status(text, color)
 
     def pad_move(self, dx, dy):
         """Режим «палец»: сдвиг пальца по области двигает курсор."""
@@ -711,9 +825,13 @@ class MouseScreen(Screen):
             rx, ry = float(r[0]), float(r[1])
         except Exception:
             return
+        if self.mode == "camera":
+            self.tick_n = (self.tick_n + 1) % 12
+            if self.tick_n == 0:
+                self.camera_status()
         if not self.pad_active:
             return
-        gain = (self.TABLE_GAIN if self.mode == "table" else self.GAIN) * self.speed
+        gain = {"table": self.TABLE_GAIN, "camera": self.CAMERA_GAIN}.get(self.mode, self.GAIN) * self.speed
         x = rx * gain * (-1 if self.inv_x else 1)
         y = ry * gain * (-1 if self.inv_y else 1)
         with self.lock:

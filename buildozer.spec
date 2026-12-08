@@ -10,7 +10,7 @@ requirements = python3,kivy==2.3.0
 orientation = portrait
 fullscreen = 0
 
-android.permissions = INTERNET,RECORD_AUDIO
+android.permissions = INTERNET,RECORD_AUDIO,CAMERA
 android.api = 34
 android.ndk = 25b
 android.minapi = 24
