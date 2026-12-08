@@ -36,7 +36,14 @@ public class Flow {
     private static final int METER_MIN_FRAMES = 8;        // сколько кадров автоэкспозиция «осматривается» перед фиксацией
     private static final int METER_MAX_FRAMES = 30;
 
-    private final FlowCore.Tracker tracker = new FlowCore.Tracker();
+    // Настройки (Python выставляет их через setOptions() до start()). Всё, что отличается от первой версии, можно выключить.
+    private boolean optLegacy = false;       // true: первая версия слежения (один блок, кадр 60 точек)
+    private boolean optHighFps = false;      // до 60 кадров/с, если камера даёт переменный диапазон
+    private boolean optManualExp = false;    // короткая ручная выдержка после осмотра сцены
+    private boolean optFixedFocus = false;   // фиксированный фокус вместо непрерывного автофокуса
+    private boolean optStabOff = false;      // выключить оптическую и видеостабилизацию
+
+    private FlowCore.Track tracker = new FlowCore.Tracker();
 
     private CameraDevice device;
     private CameraCaptureSession session;
@@ -71,8 +78,18 @@ public class Flow {
     private volatile String error = "";
     private volatile long frames = 0;
 
+    /** Включает отдельные улучшения. Вызывать до start(). */
+    public synchronized void setOptions(boolean legacy, boolean highFps, boolean manualExp, boolean fixedFocus, boolean stabOff) {
+        optLegacy = legacy;
+        optHighFps = highFps;
+        optManualExp = manualExp;
+        optFixedFocus = fixedFocus;
+        optStabOff = stabOff;
+    }
+
     public synchronized boolean start(Context context) {
         stop();
+        tracker = optLegacy ? new FlowCore.LegacyTracker() : new FlowCore.Tracker();
         error = "";
         frames = 0;
         active = false;
@@ -109,10 +126,10 @@ public class Flow {
                 error = "no_size";
                 return false;
             }
-            int[] fs = FlowCore.frameSize(size.getWidth(), size.getHeight());
+            int[] fs = FlowCore.frameSize(size.getWidth(), size.getHeight(), optLegacy ? 60 : FlowCore.SHORT_SIDE);
             dw = fs[0];
             dh = fs[1];
-            fpsRange = pickFps(ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES));
+            fpsRange = pickFps(ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES), optHighFps);
             afContinuous = false;
             int[] af = ch.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
             if (af != null) {
@@ -126,7 +143,7 @@ public class Flow {
             // а непрерывный автофокус «дышит» и меняет масштаб картинки, который слежение принимает за движение
             frameNs = fpsRange != null ? 1000000000L / Math.max(1, fpsRange.getUpper()) : 33333333L;
             Float fm = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
-            focusMin = fm == null ? 0f : fm;
+            focusMin = (fm == null || !optFixedFocus) ? 0f : fm;
             int[] caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
             boolean hasManual = false;
             if (caps != null) {
@@ -138,7 +155,7 @@ public class Flow {
             }
             Range<Long> er = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
             Range<Integer> ir = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
-            if (hasManual && er != null && ir != null) {
+            if (optManualExp && hasManual && er != null && ir != null) {
                 expMin = er.getLower();
                 expMax = er.getUpper();
                 isoMin = ir.getLower();
@@ -148,7 +165,7 @@ public class Flow {
             // Стабилизация гасит движение телефона в самой картинке: слежение видело бы его заниженным и с запозданием
             videoStabOff = false;
             int[] vs = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES);
-            if (vs != null) {
+            if (optStabOff && vs != null) {
                 for (int m : vs) {
                     if (m == CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) {
                         videoStabOff = true;
@@ -157,7 +174,7 @@ public class Flow {
             }
             opticalStabOff = false;
             int[] os = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
-            if (os != null) {
+            if (optStabOff && os != null) {
                 for (int m : os) {
                     if (m == CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF) {
                         opticalStabOff = true;
@@ -234,7 +251,7 @@ public class Flow {
         return best;
     }
 
-    private static Range<Integer> pickFps(Range<Integer>[] ranges) {
+    private static Range<Integer> pickFps(Range<Integer>[] ranges, boolean allowFast) {
         if (ranges == null) {
             return null;
         }
@@ -250,7 +267,7 @@ public class Flow {
                 }
             }
         }
-        if (fast != null) {
+        if (allowFast && fast != null) {
             return fast;
         }
         Range<Integer> best = null;

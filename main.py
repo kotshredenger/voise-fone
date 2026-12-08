@@ -447,8 +447,16 @@ class MouseScreen(Screen):
     GAIN = 200  # пикселей на радиан при скорости 1; реальная скорость = GAIN * скорость
     TABLE_GAIN = 12  # режим «по столу»: пикселей на сантиметр при скорости 1
     CAMERA_GAIN = 5  # режим «камера»: пикселей курсора на точку кадра (80 точек по длинной стороне) при скорости 1
+    # Режим «камера»: что включено. Если стало хуже, чем в первой версии, выключай по одному (False) и пересобирай.
+    CAMERA_OPTS = {
+        "legacy": False,       # True: старое слежение первой версии (один блок, кадр 60 точек), остальное не влияет
+        "high_fps": False,     # до 60 кадров/с вместо 30
+        "manual_exp": False,   # короткая выдержка 1/200 с + ISO вместо автоэкспозиции (меньше смаза, больше шума)
+        "fixed_focus": False,  # фиксированный фокус 30 см вместо автофокуса (у телефона вплотную к столу бывает мыло)
+        "stab_off": False,     # выключить стабилизацию камеры, она прячет движение телефона
+    }
     CAMERA_ACCEL = 0.0  # режим «камера»: на сколько усиливается быстрое движение (0: курсор линейный, 0.8: до 1.8 раза)
-    CAMERA_SMOOTH = 0.04  # режим «камера»: сек, за которые движение от кадра растекается по тикам (плавность; 0 выключает)
+    CAMERA_SMOOTH = 0.0  # режим «камера»: сек, за которые шаг кадра растекается по тикам (0 выключено, 0.04 сглаживает, но даёт задержку)
     CAMERA_V_LO = 10.0  # точек кадра в секунду: медленнее этого усиления нет (точное наведение)
     CAMERA_V_HI = 70.0  # точек кадра в секунду: быстрее этого усиление полное
     MODES = ("motion", "camera", "table", "finger")
@@ -683,6 +691,10 @@ class MouseScreen(Screen):
             motion = autoclass(f"org.vlauncher.phone.{name}")()
             if self.mode == "table":
                 motion.setTable(True)
+            if self.mode == "camera":
+                o = self.CAMERA_OPTS
+                motion.setOptions(bool(o["legacy"]), bool(o["high_fps"]), bool(o["manual_exp"]),
+                                  bool(o["fixed_focus"]), bool(o["stab_off"]))
             activity = autoclass("org.kivy.android.PythonActivity").mActivity
             if not motion.start(activity):
                 if self.mode == "camera":
