@@ -393,6 +393,7 @@ class MouseScreen(Screen):
         self.inv_x = bool(cfg.get("inv_x", False))
         self.inv_y = bool(cfg.get("inv_y", False))
         self.motion = None
+        self.tilt = False  # True, если гироскопа нет и курсор ведёт наклон телефона
         self.alive = False
         self.gen = 0
         self.pad_active = False
@@ -489,18 +490,24 @@ class MouseScreen(Screen):
             return
         self.set_status("")
         self.motion = None
+        self.tilt = False
         if platform == "android":
             try:
                 motion = autoclass("org.vlauncher.phone.Motion")()
                 activity = autoclass("org.kivy.android.PythonActivity").mActivity
                 if motion.start(activity):
                     self.motion = motion
+                    self.tilt = bool(motion.isTilt())
+                    if self.tilt:
+                        self.set_status("Гироскопа нет: курсор едет, пока телефон наклонён, "
+                                        "и чем сильнее наклон, тем он быстрее", MUTED)
                 else:
-                    self.set_status("В телефоне нет гироскопа: работают только кнопки", BAD)
+                    self.set_status("Датчики движения недоступны: работают только кнопки", BAD)
             except Exception as e:
                 self.set_status(f"Датчики не запустились: {e}", BAD)
         else:
             self.set_status("Датчики движения работают только на телефоне", BAD)
+        self.pad.text = self.idle_text()
         self.alive = True
         self.gen += 1
         with self.lock:
@@ -545,20 +552,24 @@ class MouseScreen(Screen):
             self.held.discard(name)
         self.events.put((name, down))
 
+    def idle_text(self):
+        return "Зажми здесь и наклоняй телефон" if self.tilt else "Зажми здесь и води телефоном"
+
     def pad_down(self):
         with self.lock:
             self.pending = [0.0, 0.0]
         if self.motion is not None:
             try:
+                self.motion.recenter()  # без гироскопа: текущее положение телефона становится нулём наклона
                 self.motion.take()  # выбрасываем накопленное, пока палец не лежал
             except Exception:
                 pass
         self.pad_active = True
-        self.pad.text = "Двигай телефоном"
+        self.pad.text = "Наклоняй телефон" if self.tilt else "Двигай телефоном"
 
     def pad_up(self):
         self.pad_active = False
-        self.pad.text = "Зажми здесь и води телефоном"
+        self.pad.text = self.idle_text()
         with self.lock:
             self.pending = [0.0, 0.0]
 
