@@ -36,6 +36,25 @@ jobs:
           key: buildozer-v3-${{ hashFiles('buildozer.spec') }}
           restore-keys: buildozer-v3-
 
+      - name: Fixed signing key
+        env:
+          KS: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          # Один и тот же ключ подписи при каждой сборке: тогда телефон ставит новую версию поверх старой.
+          if [ -n "$KS" ]; then
+            mkdir -p ~/.android
+            echo "$KS" | base64 -d > ~/.android/debug.keystore
+            echo "Using fixed signing key"
+          else
+            echo "WARNING: secret DEBUG_KEYSTORE_B64 is not set, the key will be new each build and Android will refuse to update the app"
+          fi
+
+      - name: Version code
+        run: |
+          # versionCode должен расти с каждой сборкой, иначе Android считает новую сборку старой
+          sed -i "/^version = /a android.numeric_version = $((1000 + ${{ github.run_number }}))" buildozer.spec
+          grep -n "numeric_version" buildozer.spec
+
       - name: Arrange java files
         run: |
           mkdir -p java/org/vlauncher/phone
